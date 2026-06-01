@@ -62,7 +62,34 @@ std::stack<std::string> currentDir;
 #define RATIO_Y(activeFb, dims) \
     ((mFbActive ? activeFb->second.applied_height : dims.height) / (2.0f * HALF_SCREEN_HEIGHT(activeFb)))
 
+#ifdef __vita__
+#define TEXTURE_CACHE_MAX_SIZE 1024
+#else
 #define TEXTURE_CACHE_MAX_SIZE 500
+#endif
+
+#ifdef __vita__
+#include <vitasdk.h>
+typedef enum {
+    VGL_MODE_SHADER_PAIR,
+    VGL_MODE_GLOBAL,
+    VGL_MODE_POSTPONED
+} vglSemanticMode;
+typedef enum {
+    VGL_MEM_VRAM, // CDRAM
+    VGL_MEM_RAM, // USER_RW RAM
+    VGL_MEM_SLOW, // PHYCONT_USER_RW RAM
+    VGL_MEM_BUDGET, // CDLG RAM
+    VGL_MEM_EXTERNAL, // newlib mem
+    VGL_MEM_ALL
+} vglMemType;
+extern "C" {
+void *vglAllocFromScratch(size_t size);
+void vglFree(void*);
+void vglSetParamBufferSize(uint32_t size);
+uint8_t vglInitWithCustomThreshold(int pool_size, int width, int height, int ram_threshold, int cdram_threshold, int phycont_threshold, int cdlg_threshold, SceGxmMultisampleMode msaa);
+};
+#endif
 
 namespace Fast {
 
@@ -109,13 +136,21 @@ constexpr size_t MAX_TRI_BUFFER = 256;
 Interpreter::Interpreter() {
     mRsp = new RSP();
     mRdp = new RDP();
+#ifdef __vita__
+    vglSetParamBufferSize(6 * 1024 * 1024);
+    vglInitWithCustomThreshold(0, 960, 544, 4 * 1024 * 1024, 0, 0, 0, SCE_GXM_MULTISAMPLE_4X);
+    mBufVbo = (float *)vglAllocFromScratch(10 * 1024 * 1024);
+#else
     mBufVbo = new float[MAX_TRI_BUFFER * (32 * 3)];
+#endif
 }
 
 Interpreter::~Interpreter() {
     delete mRsp;
     delete mRdp;
+#ifndef __vita__
     delete[] mBufVbo;
+#endif
 }
 
 static std::weak_ptr<Interpreter> mInstance;
@@ -125,8 +160,11 @@ void GfxSetInstance(std::shared_ptr<Interpreter> gfx) {
 }
 
 void Interpreter::Flush() {
-    if (mBufVboLen > 0) {
+    if (mBufVboNumTris > 0) {
         mRapi->DrawTriangles(mBufVbo, mBufVboLen, mBufVboNumTris);
+#ifdef __vita__
+        mBufVbo += mBufVboLen;
+#endif
         mBufVboLen = 0;
         mBufVboNumTris = 0;
     }
@@ -452,13 +490,15 @@ bool Interpreter::TextureCacheLookup(int i, const TextureCacheKey& key) {
     return false;
 }
 
-std::string Interpreter::GetBaseTexturePath(const std::string& path) {
+/*
+std::string_view Interpreter::GetBaseTexturePath(std::string_view path) {
     if (path.starts_with(Ship::IResource::gAltAssetPrefix)) {
         return path.substr(Ship::IResource::gAltAssetPrefix.length());
     }
 
     return path;
-}
+}*/
+#define GetBaseTexturePath(x) (x)
 
 void Interpreter::TextureCacheDelete(const uint8_t* origAddr) {
     while (mTextureCache.map.bucket_count() > 0) {
@@ -1031,11 +1071,22 @@ void Interpreter::ImportTextureMask(int i, int tile) {
     mRapi->UploadTexture(mTexUploadBuffer, width, height);
 }
 
+#ifdef __vita__
+extern "C" {
+    void normalize3_neon(float v[3], float d[3]);
+    void matmul4_neon(float m0[16], float m1[16], float d[16]);
+};
+#endif
+
 void Interpreter::NormalizeVector(float v[3]) {
+#ifdef __vita__
+	normalize3_neon(v, v);
+#else
     float s = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
     v[0] /= s;
     v[1] /= s;
     v[2] /= s;
+#endif
 }
 
 void Interpreter::TransposedMatrixMul(float res[3], const float a[3], const float b[4][4]) {
@@ -1045,6 +1096,9 @@ void Interpreter::TransposedMatrixMul(float res[3], const float a[3], const floa
 }
 
 void Interpreter::MatrixMul(float res[4][4], const float a[4][4], const float b[4][4]) {
+#ifdef __vita__
+	matmul4_neon((float *)b, (float *)a, (float *)res);
+#else
     float tmp[4][4];
     for (int i = 0; i < 4; i++) {
         for (int j = 0; j < 4; j++) {
@@ -1052,6 +1106,7 @@ void Interpreter::MatrixMul(float res[4][4], const float a[4][4], const float b[
         }
     }
     memcpy(res, tmp, sizeof(tmp));
+#endif
 }
 
 void Interpreter::CalculateNormalDir(const F3DLight_t* light, float coeffs[3]) {
@@ -1371,10 +1426,13 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     const uint32_t cull_back = get_attr(CULL_BACK);
 
     if ((mRsp->geometry_mode & cull_both) != 0) {
-        float dx1 = v1->x / (v1->w) - v2->x / (v2->w);
-        float dy1 = v1->y / (v1->w) - v2->y / (v2->w);
-        float dx2 = v3->x / (v3->w) - v2->x / (v2->w);
-        float dy2 = v3->y / (v3->w) - v2->y / (v2->w);
+        float inv_w1 = 1.0f / v1->w;
+        float inv_w2 = 1.0f / v2->w;
+        float inv_w3 = 1.0f / v3->w;
+        float dx1 = (v1->x * inv_w1) - (v2->x * inv_w2);
+        float dy1 = (v1->y * inv_w1) - (v2->y * inv_w2);
+        float dx2 = (v3->x * inv_w3) - (v2->x * inv_w2);
+        float dy2 = (v3->y * inv_w3) - (v2->y * inv_w2);
         float cross = dx1 * dy2 - dy1 * dx2;
 
         if ((v1->w < 0) ^ (v2->w < 0) ^ (v3->w < 0)) {
@@ -1391,14 +1449,10 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
 
         auto cull_type = mRsp->geometry_mode & cull_both;
 
-        if (cull_type == cull_front) {
-            if (cross <= 0) {
-                return;
-            }
-        } else if (cull_type == cull_back) {
-            if (cross >= 0) {
-                return;
-            }
+        if (cull_type == cull_front && cross <= 0) {
+            return;
+        } else if (cull_type == cull_back && cross >= 0) {
+            return;
         } else if (cull_type == cull_both) {
             // Why is this even an option?
             return;
@@ -1422,16 +1476,17 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     }
 
     if (mRdp->viewport_or_scissor_changed) {
-        if (memcmp(&mRdp->viewport, &mRenderingState.viewport, sizeof(mRdp->viewport)) != 0) {
+		// In SM64 viewport and scissor change always together, so no need to memcp
+        //if (memcmp(&mRdp->viewport, &mRenderingState.viewport, sizeof(mRdp->viewport)) != 0) {
             Flush();
             mRapi->SetViewport(mRdp->viewport.x, mRdp->viewport.y, mRdp->viewport.width, mRdp->viewport.height);
             mRenderingState.viewport = mRdp->viewport;
-        }
-        if (memcmp(&mRdp->scissor, &mRenderingState.scissor, sizeof(mRdp->scissor)) != 0) {
-            Flush();
+        //}
+        //if (memcmp(&mRdp->scissor, &mRenderingState.scissor, sizeof(mRdp->scissor)) != 0) {
+        //    Flush();
             mRapi->SetScissor(mRdp->scissor.x, mRdp->scissor.y, mRdp->scissor.width, mRdp->scissor.height);
             mRenderingState.scissor = mRdp->scissor;
-        }
+        //}
         mRdp->viewport_or_scissor_changed = false;
     }
 
@@ -1600,7 +1655,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     }
     if (prg != mRenderingState.mShaderProgram) {
         Flush();
-        mRapi->UnloadShader(mRenderingState.mShaderProgram);
+        //mRapi->UnloadShader(mRenderingState.mShaderProgram);
         mRapi->LoadShader(prg);
         mRenderingState.mShaderProgram = prg;
     }
@@ -1614,45 +1669,53 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
 
     mRapi->ShaderGetInfo(prg, &numInputs, usedTextures);
 
-    struct GfxClipParameters clip_parameters = mRapi->GetClipParameters();
+    bool invert_y = mRapi->GetClipParameters();
+	
+	float *buf_vbo_ptr = &mBufVbo[mBufVboLen];
+    float u_scale[2] = {0.03125f, 0.03125f};
+    float v_scale[2] = {0.03125f, 0.03125f};
+    float u_offset[2] = {0.0f, 0.0f};
+    float v_offset[2] = {0.0f, 0.0f};
+    float inv_tex_width[2] = {1.0f, 1.0f};
+    float inv_tex_height[2] = {1.0f, 1.0f};
+    
+    for (int t = 0; t < 2; t++) {
+        if (!usedTextures[t]) {
+            continue;
+        }
+
+        int shifts = mRdp->texture_tile[mRdp->first_tile_index + t].shifts;
+        int shiftt = mRdp->texture_tile[mRdp->first_tile_index + t].shiftt;
+        
+        inv_tex_width[t] = 1.0f / (float)tex_width[t];
+        inv_tex_height[t] = 1.0f / (float)tex_height[t];
+
+        if (shifts != 0) {
+            u_scale[t] *= (shifts <= 10) ? (1.0f / (1 << shifts)) : (float)(1 << (16 - shifts));
+        }
+        if (shiftt != 0) {
+            v_scale[t] *= (shiftt <= 10) ? (1.0f / (1 << shiftt)) : (float)(1 << (16 - shiftt));
+        }
+        
+        u_offset[t] = mRdp->texture_tile[mRdp->first_tile_index + t].uls * 0.25f;
+        v_offset[t] = mRdp->texture_tile[mRdp->first_tile_index + t].ult * 0.25f;
+    }
 
     for (int i = 0; i < 3; i++) {
         float z = v_arr[i]->z, w = v_arr[i]->w;
-        if (clip_parameters.z_is_from_0_to_1) {
-            z = (z + w) / 2.0f;
-        }
 
-        mBufVbo[mBufVboLen++] = v_arr[i]->x;
-        mBufVbo[mBufVboLen++] = clip_parameters.invertY ? -v_arr[i]->y : v_arr[i]->y;
-        mBufVbo[mBufVboLen++] = z;
-        mBufVbo[mBufVboLen++] = w;
-
+        *buf_vbo_ptr++ = v_arr[i]->x;
+        *buf_vbo_ptr++ = invert_y ? -v_arr[i]->y : v_arr[i]->y;
+        *buf_vbo_ptr++ = z;
+        *buf_vbo_ptr++ = w;
+		
         for (int t = 0; t < 2; t++) {
             if (!usedTextures[t]) {
                 continue;
             }
-            float u = v_arr[i]->u / 32.0f;
-            float v = v_arr[i]->v / 32.0f;
-
-            int shifts = mRdp->texture_tile[mRdp->first_tile_index + t].shifts;
-            int shiftt = mRdp->texture_tile[mRdp->first_tile_index + t].shiftt;
-            if (shifts != 0) {
-                if (shifts <= 10) {
-                    u /= 1 << shifts;
-                } else {
-                    u *= 1 << (16 - shifts);
-                }
-            }
-            if (shiftt != 0) {
-                if (shiftt <= 10) {
-                    v /= 1 << shiftt;
-                } else {
-                    v *= 1 << (16 - shiftt);
-                }
-            }
-
-            u -= mRdp->texture_tile[mRdp->first_tile_index + t].uls / 4.0f;
-            v -= mRdp->texture_tile[mRdp->first_tile_index + t].ult / 4.0f;
+            
+			float u = (v_arr[i]->u * u_scale[t]) - u_offset[t];
+            float v = (v_arr[i]->v * v_scale[t]) - v_offset[t];
 
             if ((mRdp->other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT) {
                 // Linear filter adds 0.5f to the coordinates
@@ -1662,33 +1725,33 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
                 }
             }
 
-            mBufVbo[mBufVboLen++] = u / tex_width[t];
-            mBufVbo[mBufVboLen++] = v / tex_height[t];
+            *buf_vbo_ptr++ = u * inv_tex_width[t];
+            *buf_vbo_ptr++ = v * inv_tex_height[t];
 
             bool clampS = tm & (1 << 2 * t);
             bool clampT = tm & (1 << 2 * t + 1);
 
             if (clampS) {
-                mBufVbo[mBufVboLen++] = (tex_width2[t] - 0.5f) / tex_width[t];
+                *buf_vbo_ptr++ = (tex_width2[t] - 0.5f) * inv_tex_width[t];
             }
 
             if (clampT) {
-                mBufVbo[mBufVboLen++] = (tex_height2[t] - 0.5f) / tex_height[t];
+                *buf_vbo_ptr++ = (tex_height2[t] - 0.5f) * inv_tex_height[t];
             }
         }
 
         if (use_fog) {
-            mBufVbo[mBufVboLen++] = mRdp->fog_color.r / 255.0f;
-            mBufVbo[mBufVboLen++] = mRdp->fog_color.g / 255.0f;
-            mBufVbo[mBufVboLen++] = mRdp->fog_color.b / 255.0f;
-            mBufVbo[mBufVboLen++] = v_arr[i]->color.a / 255.0f; // fog factor (not alpha)
+            *buf_vbo_ptr++ = mRdp->fog_color.r;
+            *buf_vbo_ptr++ = mRdp->fog_color.g;
+            *buf_vbo_ptr++ = mRdp->fog_color.b;
+            *buf_vbo_ptr++ = v_arr[i]->color.a; // fog factor (not alpha)
         }
 
         if (use_grayscale) {
-            mBufVbo[mBufVboLen++] = mRdp->grayscale_color.r / 255.0f;
-            mBufVbo[mBufVboLen++] = mRdp->grayscale_color.g / 255.0f;
-            mBufVbo[mBufVboLen++] = mRdp->grayscale_color.b / 255.0f;
-            mBufVbo[mBufVboLen++] = mRdp->grayscale_color.a / 255.0f; // lerp interpolation factor (not alpha)
+            *buf_vbo_ptr++ = mRdp->grayscale_color.r;
+            *buf_vbo_ptr++ = mRdp->grayscale_color.g;
+            *buf_vbo_ptr++ = mRdp->grayscale_color.b;
+            *buf_vbo_ptr++ = mRdp->grayscale_color.a; // lerp interpolation factor (not alpha)
         }
 
         for (int j = 0; j < numInputs; j++) {
@@ -1749,15 +1812,15 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
                         break;
                 }
                 if (k == 0) {
-                    mBufVbo[mBufVboLen++] = color->r / 255.0f;
-                    mBufVbo[mBufVboLen++] = color->g / 255.0f;
-                    mBufVbo[mBufVboLen++] = color->b / 255.0f;
+                    *buf_vbo_ptr++ = color->r * (1.0f / 255.0f);
+                    *buf_vbo_ptr++ = color->g * (1.0f / 255.0f);
+                    *buf_vbo_ptr++ = color->b * (1.0f / 255.0f);
                 } else {
                     if (use_fog && color == &v_arr[i]->color) {
                         // Shade alpha is 100% for fog
-                        mBufVbo[mBufVboLen++] = 1.0f;
+                        *buf_vbo_ptr++ = 1.0f;
                     } else {
-                        mBufVbo[mBufVboLen++] = color->a / 255.0f;
+                        *buf_vbo_ptr++ = color->a * (1.0f / 255.0f);
                     }
                 }
             }
@@ -1769,11 +1832,16 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
         // mBufVbo[mBufVboLen++] = color->b / 255.0f;
         // mBufVbo[mBufVboLen++] = color->a / 255.0f;
     }
-
+	
+	mBufVboLen = buf_vbo_ptr - mBufVbo;
+#ifdef __vita__
+	mBufVboNumTris++;
+#else
     if (++mBufVboNumTris == MAX_TRI_BUFFER) {
         // if (++mBufVbo_num_tris == 1) {
         Flush();
     }
+#endif
 }
 
 void Interpreter::GfxSpGeometryMode(uint32_t clear, uint32_t set) {
@@ -1789,8 +1857,8 @@ void Interpreter::GfxSpExtraGeometryMode(uint32_t clear, uint32_t set) {
 void Interpreter::AdjustVIewportOrScissor(XYWidthHeight* area) {
     if (!mFbActive) {
         // Adjust the y origin based on the y-inversion for the active framebuffer
-        GfxClipParameters clipParameters = mRapi->GetClipParameters();
-        if (clipParameters.invertY) {
+        bool invertY = mRapi->GetClipParameters();
+        if (invertY) {
             area->y -= area->height;
         } else {
             area->y = mNativeDimensions.height - area->y;
@@ -2058,10 +2126,10 @@ void Interpreter::GfxDpLoadBlock(uint8_t tile, uint32_t uls, uint32_t ult, uint3
     // orig_size_bytes,
     //         mRdp->texture_to_load.siz, lrs);
 
-    const std::string& texPath =
+    const std::string_view texPath =
         mRdp->texture_to_load.raw_tex_metadata.resource != nullptr
             ? GetBaseTexturePath(mRdp->texture_to_load.raw_tex_metadata.resource->GetInitData()->Path)
-            : "";
+            : std::string_view{};
     auto maskedTextureIter = mMaskedTextures.find(texPath);
     if (maskedTextureIter != mMaskedTextures.end()) {
         mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].masked = true;
@@ -2128,10 +2196,10 @@ void Interpreter::GfxDpLoadTile(uint8_t tile, uint32_t uls, uint32_t ult, uint32
     mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].raw_tex_metadata = mRdp->texture_to_load.raw_tex_metadata;
     mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].addr = mRdp->texture_to_load.addr + start_offset_bytes;
 
-    const std::string& texPath =
+    const std::string_view texPath =
         mRdp->texture_to_load.raw_tex_metadata.resource != nullptr
             ? GetBaseTexturePath(mRdp->texture_to_load.raw_tex_metadata.resource->GetInitData()->Path)
-            : "";
+            : std::string_view{};
     auto maskedTextureIter = mMaskedTextures.find(texPath);
     if (maskedTextureIter != mMaskedTextures.end()) {
         mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].masked = true;
@@ -2509,8 +2577,9 @@ void Interpreter::Gfxs2dexBgCopy(F3DuObjBg* bg) {
     RawTexMetadata rawTexMetadata = {};
 
     if ((bool)gfx_check_image_signature((char*)data)) {
+		
         std::shared_ptr<Fast::Texture> tex = std::static_pointer_cast<Fast::Texture>(
-            Ship::Context::GetInstance()->GetResourceManager()->LoadResourceProcess((char*)data));
+            Ship::Context::GetInstance()->GetResourceManager()->LoadResourceProcessFast((char*)data + 7));
         texFlags = tex->Flags;
         rawTexMetadata.width = tex->Width;
         rawTexMetadata.height = tex->Height;
@@ -2547,7 +2616,7 @@ void Interpreter::Gfxs2dexBg1cyc(F3DuObjBg* bg) {
 
     if ((bool)gfx_check_image_signature((char*)data)) {
         std::shared_ptr<Fast::Texture> tex = std::static_pointer_cast<Fast::Texture>(
-            Ship::Context::GetInstance()->GetResourceManager()->LoadResourceProcess((char*)data));
+            Ship::Context::GetInstance()->GetResourceManager()->LoadResourceProcessFast((char*)data + 7));
         texFlags = tex->Flags;
         rawTexMetadata.width = tex->Width;
         rawTexMetadata.height = tex->Height;
@@ -3343,7 +3412,7 @@ bool gfx_set_timg_handler_rdp(F3DGfx** cmd0) {
     if ((i & 1) != 1) {
         if (gfx_check_image_signature(imgData) == 1) {
             std::shared_ptr<Fast::Texture> tex = std::static_pointer_cast<Fast::Texture>(
-                Ship::Context::GetInstance()->GetResourceManager()->LoadResourceProcess(imgData));
+                Ship::Context::GetInstance()->GetResourceManager()->LoadResourceProcessFast(imgData + 7));
 
             if (tex == nullptr) {
                 (*cmd0)++;
@@ -3371,7 +3440,7 @@ bool gfx_set_timg_otr_hash_handler_custom(F3DGfx** cmd0) {
     (*cmd0)++;
     uint64_t hash = ((uint64_t)(*cmd0)->words.w0 << 32) + (uint64_t)(*cmd0)->words.w1;
 
-    const char* fileName = Ship::Context::GetInstance()->GetResourceManager()->GetArchiveManager()->HashToCString(hash);
+    auto fileName = Ship::Context::GetInstance()->GetResourceManager()->GetArchiveManager()->HashToString(hash);
     uint32_t texFlags = 0;
     RawTexMetadata rawTexMetadata = {};
 
@@ -3380,9 +3449,7 @@ bool gfx_set_timg_otr_hash_handler_custom(F3DGfx** cmd0) {
         return false;
     }
 
-    std::shared_ptr<Fast::Texture> texture =
-        std::static_pointer_cast<Fast::Texture>(Ship::Context::GetInstance()->GetResourceManager()->LoadResourceProcess(
-            Ship::Context::GetInstance()->GetResourceManager()->GetArchiveManager()->HashToCString(hash)));
+    std::shared_ptr<Fast::Texture> texture = std::static_pointer_cast<Fast::Texture>(Ship::Context::GetInstance()->GetResourceManager()->LoadResourceProcess(*fileName));
     if (texture != nullptr) {
         texFlags = texture->Flags;
         rawTexMetadata.width = texture->Width;
@@ -3419,7 +3486,7 @@ bool gfx_set_timg_otr_hash_handler_custom(F3DGfx** cmd0) {
 
         if (tex != NULL) {
             Interpreter* gfx = mInstance.lock().get();
-            gfx->GfxDpSetTextureImage(fmt, size, width, fileName, texFlags, rawTexMetadata, tex);
+            gfx->GfxDpSetTextureImage(fmt, size, width, nullptr, texFlags, rawTexMetadata, tex);
         }
     } else {
         SPDLOG_ERROR("G_SETTIMG_OTR_HASH: Texture is null");
@@ -4341,7 +4408,7 @@ void Interpreter::RunGuiOnly() {
     }
 }
 
-void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements) {
+void Interpreter::Run(Gfx* commands, const robin_hood::unordered_map<Mtx*, MtxF>& mtx_replacements) {
     SpReset();
 
     mGetPixelDepthPending.clear();
@@ -4411,6 +4478,9 @@ void Interpreter::EndFrame() {
     mWapi->SwapBuffersBegin();
     mRapi->FinishRender();
     mWapi->SwapBuffersEnd();
+#ifdef __vita__
+	mBufVbo = (float*)vglAllocFromScratch(10 * 1024 * 1024);
+#endif
 }
 
 void gfx_set_target_ucode(UcodeHandlers ucode) {
@@ -4544,7 +4614,8 @@ int32_t gfx_check_image_signature(const char* imgData) {
     }
 
     if (i != 0) {
-        return Ship::Context::GetInstance()->GetResourceManager()->OtrSignatureCheck(imgData);
+		static const char* sOtrSignature = "__OTR__";
+		return strncmp(imgData, sOtrSignature, strlen(sOtrSignature)) == 0;
     }
 
     return 0;

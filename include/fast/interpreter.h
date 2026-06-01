@@ -9,6 +9,7 @@
 #include <vector>
 #include <stack>
 #include <string>
+#include <string_view>
 
 #include "fast/lus_gbi.h"
 #include "fast/types.h"
@@ -17,6 +18,9 @@
 
 #include "fast/resource/type/Texture.h"
 #include "ship/resource/Resource.h"
+
+#include "fast/types.h"
+#include "robin_hood.h"
 
 // TODO figure out why changing these to 640x480 makes the game only render in a quarter of the window
 #define SCREEN_WIDTH 320
@@ -27,6 +31,10 @@
 
 #ifdef __cplusplus
 #include <compare>
+#endif
+
+#ifdef __vita__
+#include <vitasdk.h>
 #endif
 
 /*enum {
@@ -175,6 +183,16 @@ struct TextureCacheKey {
     uint8_t palette_index;
     uint32_t size_bytes;
 
+#ifdef __vita__
+    bool operator==(const TextureCacheKey& rhs) const {
+        return !sceClibMemcmp(&rhs, this, sizeof(TextureCacheKey));
+    };
+    struct Hasher {
+        size_t operator()(const TextureCacheKey& key) const noexcept {
+            return (size_t)key.texture_addr;
+        }
+    };
+#else
     bool operator==(const TextureCacheKey&) const noexcept = default;
 
     struct Hasher {
@@ -183,10 +201,8 @@ struct TextureCacheKey {
             return (size_t)(addr ^ (addr >> 5));
         }
     };
+#endif
 };
-
-typedef std::unordered_map<TextureCacheKey, struct TextureCacheValue, TextureCacheKey::Hasher> TextureCacheMap;
-typedef std::pair<const TextureCacheKey, struct TextureCacheValue> TextureCacheNode;
 
 struct TextureCacheValue {
     uint32_t texture_id;
@@ -195,6 +211,10 @@ struct TextureCacheValue {
 
     std::list<struct TextureCacheMapIter>::iterator lru_location;
 };
+
+typedef std::unordered_map<TextureCacheKey, struct TextureCacheValue, TextureCacheKey::Hasher> TextureCacheMap;
+typedef std::pair<const TextureCacheKey, struct TextureCacheValue> TextureCacheNode;
+
 
 struct TextureCacheMapIter {
     TextureCacheMap::iterator it;
@@ -364,7 +384,7 @@ class Interpreter {
     GfxRenderingAPI* GetCurrentRenderingAPI();
     void StartFrame();
     void RunGuiOnly();
-    void Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements);
+    void Run(Gfx* commands, const robin_hood::unordered_map<Mtx*, MtxF>& mtx_replacements);
     void EndFrame();
     void HandleWindowEvents();
     bool IsFrameReady();
@@ -466,7 +486,7 @@ class Interpreter {
     static const char* CCMUXtoStr(uint32_t ccmux);
     static const char* ACMUXtoStr(uint32_t acmux);
     static void GenerateCC(ColorCombiner* comb, const ColorCombinerKey& key);
-    static std::string GetBaseTexturePath(const std::string& path);
+    static std::string_view GetBaseTexturePath(std::string_view path);
     static void NormalizeVector(float v[3]);
     static void TransposedMatrixMul(float res[3], const float a[3], const float b[4][4]);
     static void MatrixMul(float res[4][4], const float a[4][4], const float b[4][4]);
@@ -510,9 +530,9 @@ class Interpreter {
 
     std::set<std::pair<float, float>> mGetPixelDepthPending; // get_pixel_depth_pending;
     std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff> mGetPixelDepthCached; // get_pixel_depth_cached;
-    std::map<std::string, MaskedTextureEntry> mMaskedTextures;
+    std::map<std::string, MaskedTextureEntry, std::less<>> mMaskedTextures;
 
-    const std::unordered_map<Mtx*, MtxF>* mCurMtxReplacements;
+    const robin_hood::unordered_map<Mtx*, MtxF>* mCurMtxReplacements;
     bool mMarkerOn; // This was originally a debug feature. Now it seems to control s2dex?
     std::vector<std::string> shader_ids;
     int mInterpolationIndex;
